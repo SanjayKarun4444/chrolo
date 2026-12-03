@@ -12,6 +12,45 @@ from .safety import redact_trace
 from .trajectory import run_trajectory
 
 
+def _ddmin(
+    events: list[Event], fails: Callable[[list[Event]], bool], *, max_checks: int
+) -> tuple[list[Event], int, int, bool]:
+    """Classic subset/complement ddmin, with invalid subsets treated as unresolved."""
+    current = list(events)
+    checks = 1  # Include the baseline just as Chrolo does.
+    invalid = 0
+    if not fails(current):
+        raise ValueError("Baseline does not reproduce the specified failure")
+    granularity = 2
+    while current:
+        size = len(current)
+        partitions = min(granularity, size)
+        boundaries = [i * size // partitions for i in range(partitions + 1)]
+        ranges = list(zip(boundaries, boundaries[1:]))
+        subsets = (current[start:end] for start, end in ranges if end - start < size)
+        complements = (current[:start] + current[end:] for start, end in ranges)
+        for candidates, next_granularity in ((subsets, 2), (complements, max(2, granularity - 1))):
+            for candidate in candidates:
+                if checks >= max_checks:
+                    return current, checks, invalid, False
+                checks += 1
+                retained = {event.id for event in candidate}
+                if any(dep not in retained for event in candidate for dep in event.requires):
+                    invalid += 1
+                elif fails(candidate):
+                    current = candidate
+                    granularity = next_granularity
+                    break
+            else:
+                continue
+            break
+        else:
+            if granularity >= size:
+                break
+            granularity = min(size, granularity * 2)
+    return current, checks, invalid, True
+
+
 def _naive_minimize(
     events: list[Event], run: Callable[[list[Event]], Any], oracle: Callable[[Any], bool]
 ) -> tuple[list[Event], int]:
@@ -35,30 +74,36 @@ def _measure(
     repeat: int, extra_metrics: dict[str, Any] | None = None,
     fixed_run: Callable[[list[Event]], Any] | None = None,
 ) -> dict[str, Any]:
-    repeated = []
-    run_started = time.perf_counter()
-    for _ in range(repeat):
+    def reproduces(candidate: list[Event]) -> bool:
         try:
-            repeated.append(bool(oracle(run(list(events)))))
+            return bool(oracle(run(list(candidate))))
         except Exception:
-            repeated.append(False)
+            return False
+
+    run_started = time.perf_counter()
+    full_reproductions = sum(reproduces(events) for _ in range(repeat))
     replay_ms = (time.perf_counter() - run_started) * 1000 / repeat
 
     started = time.perf_counter()
     result = minimize(events, run, oracle)
     minimize_ms = (time.perf_counter() - started) * 1000
-    try:
-        preserved = bool(oracle(run(list(result.events))))
-    except Exception:
-        preserved = False
+    reduced_reproductions = sum(reproduces(result.events) for _ in range(repeat))
+    started = time.perf_counter()
+    ddmin_events, ddmin_checks, ddmin_invalid, ddmin_complete = _ddmin(
+        events, reproduces, max_checks=1000
+    )
+    ddmin_ms = (time.perf_counter() - started) * 1000
+    ddmin_reproductions = sum(reproduces(ddmin_events) for _ in range(repeat))
     original_size = len(events)
     reduced_size = len(result.events)
     naive_events, naive_checks = _naive_minimize(events, run, oracle)
     naive_size = len(naive_events)
     report = {
         "repetitions": repeat,
-        "reproduction_rate": sum(repeated) / repeat,
-        "failure_signature_preserved": preserved,
+        "reproduction_rate": full_reproductions / repeat,
+        "full_trace_reproductions": full_reproductions,
+        "reduced_trace_reproductions": reduced_reproductions,
+        "failure_signature_preserved": reduced_reproductions == repeat,
         "original_events": original_size,
         "remaining_events": reduced_size,
         "shrink_percent": round(100 * (original_size - reduced_size) / original_size, 2) if original_size else 0.0,
@@ -72,6 +117,14 @@ def _measure(
         "naive_candidate_checks": naive_checks,
         "replay_overhead_ms_per_run": round(replay_ms, 4),
         "minimize_elapsed_ms": round(minimize_ms, 4),
+        "ddmin_remaining_events": len(ddmin_events),
+        "ddmin_shrink_percent": round(100 * (original_size - len(ddmin_events)) / original_size, 2) if original_size else 0.0,
+        "ddmin_candidate_checks": ddmin_checks - 1,
+        "ddmin_dependency_invalid_candidates": ddmin_invalid,
+        "ddmin_candidate_replays": ddmin_checks - 1 - ddmin_invalid,
+        "ddmin_search_completed": ddmin_complete,
+        "ddmin_reproductions": ddmin_reproductions,
+        "ddmin_elapsed_ms": round(ddmin_ms, 4),
         "fixture_size_bytes": len(json.dumps([event.to_dict() for event in events], separators=(",", ":")).encode("utf-8")),
         "reduced_fixture_size_bytes": len(json.dumps([event.to_dict() for event in result.events], separators=(",", ":")).encode("utf-8")),
         "naive_fixture_size_bytes": len(json.dumps([event.to_dict() for event in naive_events], separators=(",", ":")).encode("utf-8")),
@@ -336,6 +389,8 @@ def run_dataset(dataset: Any, *, repeat: int = 20) -> dict[str, Any]:
         except Exception as exc:
             raise RuntimeError(f"Benchmark case {case_id!r} failed: {type(exc).__name__}") from exc
 
+    cases_measured = list(results.values())
+    replay_attempts = len(cases_measured) * repeat
     return {
         "format": "chrolo.benchmark.results.v1",
         "dataset_format": "chrolo.benchmark.dataset.v1",
@@ -346,6 +401,14 @@ def run_dataset(dataset: Any, *, repeat: int = 20) -> dict[str, Any]:
         "repeat": repeat,
         "aggregate": {
             "case_count": len(results),
+            "replay_attempts_per_trace_variant": replay_attempts,
+            "full_trace_reproductions": sum(item["full_trace_reproductions"] for item in cases_measured),
+            "reduced_trace_reproductions": sum(item["reduced_trace_reproductions"] for item in cases_measured),
+            "ddmin_reproductions": sum(item["ddmin_reproductions"] for item in cases_measured),
+            "ddmin_completed_cases": sum(item["ddmin_search_completed"] for item in cases_measured),
+            "mean_ddmin_shrink_percent": round(sum(item["ddmin_shrink_percent"] for item in cases_measured) / len(results), 2),
+            "mean_ddmin_candidate_checks": round(sum(item["ddmin_candidate_checks"] for item in cases_measured) / len(results), 2),
+            "mean_ddmin_candidate_replays": round(sum(item["ddmin_candidate_replays"] for item in cases_measured) / len(results), 2),
             "mean_reproduction_rate": round(sum(item["reproduction_rate"] for item in results.values()) / len(results), 4),
             "signature_preservation_rate": round(sum(bool(item["failure_signature_preserved"]) for item in results.values()) / len(results), 4),
             "mean_shrink_percent": round(sum(item["shrink_percent"] for item in results.values()) / len(results), 2),

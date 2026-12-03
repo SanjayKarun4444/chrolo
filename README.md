@@ -2,29 +2,19 @@
 
 **Turn reproducible agent failures into small, executable regression tests.**
 
-Chrolo captures the inputs and explicitly wrapped model/tool interactions behind an agent failure, replays them offline, and removes unnecessary events while preserving the same failure. The result is a reviewable fixture and a pytest test that exercises your application code.
+When an agent run fails, Chrolo helps you find which steps you need to reproduce the bug. Give it an executable runner and a Python function that identifies the failure. Chrolo removes events while respecting their dependencies, verifies that the failure still occurs, and generates a pytest test you can rerun after fixing your code. Recorded model and tool calls can replay offline through Chrolo's wrappers.
 
 **Python 3.10+ · MIT licensed · Experimental alpha**
 
 Alpha version: **0.2.0a1**. See the [release notes](docs/releases/0.2.0a1.md) and [changelog](CHANGELOG.md). Source installation is documented below; package-registry publication is a separate step.
 
-[Quickstart](#quickstart) · [Documentation](#documentation) · [Examples](examples/README.md) · [Contributing](CONTRIBUTING.md)
+[Quickstart](#quickstart) · [Benchmark results](#validation-and-evidence) · [Documentation](#documentation) · [Contributing](CONTRIBUTING.md)
 
-## Why Chrolo?
+## What it looks like
 
-A failed agent run can contain dozens of steps, external responses, and unrelated actions. Chrolo helps turn that history into something you can debug and keep in your test suite:
+**94 recorded actions → 1 action, with the same failure reproduced 3/3 times.** In one recorded OpenHands case, Chrolo reduced a PyHOCON packaging failure to the single action needed to reproduce it.
 
-- **Reproduce the same failure.** Define a precise Python failure predicate and verify it during replay and reduction.
-- **Reduce the case.** Remove input events while respecting declared dependencies and retaining the failure signature.
-- **Replay recorded interactions.** Explicitly wrapped model/tool calls use saved responses with strict request matching and no live fallback.
-- **Generate a regression test.** Run the test against your current implementation before and after a source fix.
-- **Review the evidence.** Inspect deletion history, rejected candidates, check counts, and the scope of the minimality result.
-
-```text
-Captured failure → Verified replay → Reduced fixture → Regression test
-```
-
-Chrolo is useful when you can expose a deterministic runner or an instrumented graph and identify the specific failure you want to preserve. It remains an experimental tool with explicit integration boundaries.
+The [quickstart](#quickstart) reproduces the workflow locally with a ticket-selection bug. It takes you from a recorded failure to a generated test that fails before the fix and passes afterward, without API keys or Docker.
 
 ## Installation
 
@@ -174,7 +164,11 @@ Use `python -m chrolo <command> --help` for arguments. The `chrolo` console comm
 
 ## Validation and evidence
 
-The latest local validation checkpoint is **2026-11-19**:
+The [December 2026 benchmark report](benchmarks/comprehensive-results.md) covers **645 selected cases** with reproducible signatures. Event counts fell **23.30% on average**, and every generated test showed the expected behavior with its broken runner and paired control. The largest cohort checks recorded tool-call or output differences without re-executing tools.
+
+In the 78 mock-backed AgentTelemetry cases, Chrolo and classic delta debugging both removed **74.23% of events on average**. Chrolo used **51.4% fewer candidate replays** on that cohort and **9.7% more across all 645 cases**.
+
+The **2026-11-19** validation checkpoint recorded:
 
 - **306 tests passed**, with three opt-in Docker cases skipped in the standard suite.
 - **28 real-action regression-gate checks passed** across three repository tasks, including repeated failure replay, passing empty controls, and paired action-removal controls.
@@ -186,7 +180,7 @@ The latest local validation checkpoint is **2026-11-19**:
 | Vermouth | 68 → 2 | Legacy DSSP compatibility with a deterministic executable fixture |
 | PyFilesystem | 59 → 4 | Installed-plugin errors retain their cause, using deterministic plugin fixtures |
 
-The PyFilesystem screen retained all three preselected candidates: two negative results and one reproducible failure, each screened three times. These selected cases establish task-specific evidence, not corpus-wide reliability or measured developer time savings. Minimality means 1-minimal under tested cascade deletions within the check budget; it does not mean globally smallest. Existing synthetic benchmarks do not establish an efficiency advantage over a naive deletion baseline.
+The PyFilesystem screen ran each of three preselected candidates three times and found one reproducible failure. Chrolo reports 1-minimality under tested cascade deletions when it can verify it within the check budget.
 
 Full methods, controls, negative outcomes, and limitations are in the [benchmark guide](benchmarks/README.md) and [PyFilesystem evidence](docs/pyfilesystem-evidence.md). Fresh installed-wheel checks also pass the core workflow and all 44 Docker-runner contract checks outside the checkout. Hosted CI passed the preceding runtime milestone; the updated alpha-candidate workflow awaits an authorized push. An external developer trial remains open.
 

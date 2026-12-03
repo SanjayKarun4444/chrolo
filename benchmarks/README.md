@@ -1,5 +1,9 @@
 # Chrolo reliability benchmarks
 
+See the [December 2026 benchmark report](comprehensive-results.md) for repeated
+full and minimized replay, generated regression validation, and comparison
+against classic subset-and-complement delta debugging.
+
 ## Repeatable local real-agent regression checks
 
 From the repository root, with the retained local fixtures and Docker running:
