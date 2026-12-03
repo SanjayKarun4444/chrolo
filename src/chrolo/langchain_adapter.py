@@ -55,8 +55,17 @@ class BoundaryChatModel:
 
         if not isinstance(messages, (list, tuple)):
             raise TypeError("messages must be a list of LangChain messages")
+        request_messages = []
+        for message in messages:
+            serialized = message_to_dict(message)
+            message_id = serialized["data"].get("id")
+            # A fresh message may get a random LangChain ID from its default factory.
+            # Use the historical no-ID representation for matching these inputs.
+            if isinstance(message_id, str) and message_id.startswith("lc_") and "id" not in message.model_fields_set:
+                serialized["data"]["id"] = None
+            request_messages.append(serialized)
         request = {
-            "messages": [message_to_dict(message) for message in messages],
+            "messages": request_messages,
             "stop": stop,
             "kwargs": kwargs,
         }

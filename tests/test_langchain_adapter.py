@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+from uuid import uuid4
+
 import pytest
 
 langchain_core = pytest.importorskip("langchain_core")
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
-from pydantic import PrivateAttr
+from pydantic import Field, PrivateAttr
 
-from chrolo.cassette import BoundaryContext, CassetteRecorder, RecordedCallError, ReplaySession
+from chrolo.cassette import BoundaryContext, CassetteRecorder, RecordedCallError, ReplayMismatch, ReplaySession
 from chrolo.langchain_adapter import BoundaryChatModel
 
 
@@ -27,13 +29,19 @@ class FakeModel(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=AIMessage(content="ok"))])
 
 
-def test_record_then_replay_never_invokes_model_again():
+class HumanMessageWithDefaultID(HumanMessage):
+    # Exercise newer LangChain defaults even on older supported releases.
+    id: str | None = Field(default_factory=lambda: f"lc_{uuid4()}")
+
+
+@pytest.mark.parametrize("message_type", [HumanMessage, HumanMessageWithDefaultID])
+def test_record_then_replay_never_invokes_model_again(message_type):
     model = FakeModel()
     recorder = CassetteRecorder()
     live = BoundaryChatModel(
         model, BoundaryContext.recording(recorder), "fake:stable", context={"node": "planner"}
     )
-    response = live.invoke([HumanMessage(content="hello")], temperature=0)
+    response = live.invoke([message_type(content="hello")], temperature=0)
     trace = recorder.to_dict()
 
     replay_model = FakeModel()
@@ -43,16 +51,17 @@ def test_record_then_replay_never_invokes_model_again():
         "fake:stable",
         context={"node": "planner"},
     )
-    assert replay.invoke([HumanMessage(content="hello")], temperature=0) == response
+    assert replay.invoke([message_type(content="hello")], temperature=0) == response
     assert model._calls == 1
     assert replay_model._calls == 0
 
 
-def test_request_mismatch_fails_before_provider_call():
+@pytest.mark.parametrize("changed", [{"content": "different"}, {"id": "explicit-2"}])
+def test_request_mismatch_fails_before_provider_call(changed):
     model = FakeModel()
     recorder = CassetteRecorder()
     BoundaryChatModel(model, BoundaryContext.recording(recorder), "fake:stable").invoke(
-        [HumanMessage(content="hello")]
+        [HumanMessage(content="hello", id="explicit-1")]
     )
     replay_model = FakeModel()
     replay = BoundaryChatModel(
@@ -60,18 +69,19 @@ def test_request_mismatch_fails_before_provider_call():
         BoundaryContext.replaying(ReplaySession.from_dict(recorder.to_dict())),
         "fake:stable",
     )
-    with pytest.raises(Exception, match="request differs"):
-        replay.invoke([HumanMessage(content="different")])
+    with pytest.raises(ReplayMismatch, match="request differs"):
+        replay.invoke([HumanMessage(**({"content": "hello", "id": "explicit-1"} | changed))])
     assert replay_model._calls == 0
 
 
-def test_recorded_provider_error_replays_without_live_call():
+@pytest.mark.parametrize("message_type", [HumanMessage, HumanMessageWithDefaultID])
+def test_recorded_provider_error_replays_without_live_call(message_type):
     model = FakeModel()
     model._fail = True
     recorder = CassetteRecorder()
     live = BoundaryChatModel(model, BoundaryContext.recording(recorder), "fake:stable")
     with pytest.raises(RuntimeError, match="provider unavailable"):
-        live.invoke([HumanMessage(content="hello")])
+        live.invoke([message_type(content="hello")])
 
     replay_model = FakeModel()
     replay = BoundaryChatModel(
@@ -80,5 +90,5 @@ def test_recorded_provider_error_replays_without_live_call():
         "fake:stable",
     )
     with pytest.raises(RecordedCallError, match="provider unavailable"):
-        replay.invoke([HumanMessage(content="hello")])
+        replay.invoke([message_type(content="hello")])
     assert replay_model._calls == 0
